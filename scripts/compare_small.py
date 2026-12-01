@@ -388,9 +388,29 @@ def judge(out_dir: str, device) -> None:
               f"rep3 {result['judge']['rep3']:.1%}", flush=True)
 
 
+def dump_blind(out_dir: str, seed: int = 0) -> None:
+    """Print every generation under a random code, for an outside judge; the code-to-model
+    key goes to <out>/blind_key.json and is printed last."""
+    import random
+
+    samples = []
+    for f in sorted(os.listdir(out_dir)):
+        if f.endswith(".json") and f != "blind_key.json":
+            r = json.load(open(os.path.join(out_dir, f), encoding="utf-8"))
+            samples += [(r["model"], g) for g in r.get("generations", [])]
+    random.Random(seed).shuffle(samples)
+    key = {}
+    for k, (model, g) in enumerate(samples):
+        code = f"S{k:03d}"
+        key[code] = model
+        print(f"### {code}\nPROMPT: {g['prompt']}\nCONTINUATION: {g['text'][:256]!r}\n")
+    json.dump(key, open(os.path.join(out_dir, "blind_key.json"), "w"), indent=0)
+    print("KEY " + json.dumps(key))
+
+
 def report(out_dir: str) -> None:
     results = [json.load(open(os.path.join(out_dir, f), encoding="utf-8"))
-               for f in sorted(os.listdir(out_dir)) if f.endswith(".json")]
+               for f in sorted(os.listdir(out_dir)) if f.endswith(".json") and f != "blind_key.json"]
     tasks = list(LIMITS)
     head = ["model", "params", "train tokens"] + tasks + ["avg", "wiki bpb", "judge bpb", "rep3", "gen bytes/s"]
     print("| " + " | ".join(head) + " |")
@@ -439,12 +459,15 @@ def main() -> None:
     parser.add_argument("--redo", action="store_true", help="re-run models that already have results")
     parser.add_argument("--judge", action="store_true")
     parser.add_argument("--report", action="store_true")
+    parser.add_argument("--dump_blind", action="store_true", help="print generations under random codes")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     if args.report:
         return report(args.out)
+    if args.dump_blind:
+        return dump_blind(args.out)
     if args.judge:
         return judge(args.out, device)
     for name in args.models.split(","):
