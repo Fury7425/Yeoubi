@@ -38,16 +38,22 @@ from yeoubi.diffusion import CosineSchedule  # noqa: E402
 from yeoubi.sample import denoise, load_model_from_checkpoint  # noqa: E402
 
 
+TAIL = 0   # masked bytes appended after the scored text; set from --tail
+
+
 def continuation(scorer: Scorer, context: str, cont: str, n_loops, max_ctx: int = 1024,
-                 chunk: int = 48) -> tuple[float, int, bool]:
+                 chunk: int = 48, tail: int | None = None) -> tuple[float, int, bool]:
     """(log p(cont | context), bytes in cont, greedy decode matches cont).
 
     Byte i of the continuation is scored with bytes < i visible and bytes >= i masked,
     so the sum is an exact chain-rule log-likelihood. Rows for several i run as one batch.
+    `tail` masked bytes after the continuation stand for the unknown rest of the text:
+    training chunks never end exactly where a task's answer does.
     """
+    tail = TAIL if tail is None else tail
     ctx = context.encode()[-max_ctx:]
     tgt = cont.encode()
-    ids, valid = scorer.pad(list(ctx + tgt))
+    ids, valid = scorer.pad(list(ctx + tgt) + [MASK_TOKEN_ID] * tail)
     start, n, length = len(ctx), len(tgt), int(valid.sum())
     total, greedy = 0.0, True
     for c0 in range(0, n, chunk):
@@ -55,7 +61,7 @@ def continuation(scorer: Scorer, context: str, cont: str, n_loops, max_ctx: int 
         batch = ids.repeat(len(rows), 1)
         for k, i in enumerate(rows):
             batch[k, start + i:start + n] = MASK_TOKEN_ID
-        t = CosineSchedule.inverse(torch.tensor([(n - i) / length for i in rows])).to(scorer.device)
+        t = CosineSchedule.inverse(torch.tensor([(n - i + tail) / length for i in rows])).to(scorer.device)
         lp = scorer.logprobs(batch, valid.expand(len(rows), -1), t, n_loops)
         r = torch.arange(len(rows), device=scorer.device)
         pos = torch.tensor([start + i for i in rows], device=scorer.device)
@@ -171,6 +177,32 @@ def context_use(scorer, docs, n_loops) -> None:
         print(f"  {name:<24} {nats / n / 0.6931471805599453:.3f} bits/byte", flush=True)
 
 
+@torch.no_grad()
+def edge_probe(scorer, docs, n_loops) -> None:
+    """Does ending the canvas right after the scored word hurt, and does a masked tail fix it?
+
+    Scores one word near byte 1000 of each held-out doc, chain rule, with only left
+    context visible, two ways: the canvas ends right after the word, or 64 masked bytes
+    follow it (the shape of a training chunk, where text goes on past any position).
+    """
+    rows = {"ends after word": [0.0, 0, 0], "64 masked bytes after": [0.0, 0, 0]}
+    for doc in docs:
+        text = bytes(b for b in doc if b < 256).decode("utf-8", errors="ignore")
+        cut = text.find(" ", 1000)
+        end = text.find(" ", cut + 1)
+        if cut < 0 or end < 0 or end - cut > 16:
+            continue
+        for name, tail in (("ends after word", 0), ("64 masked bytes after", 64)):
+            lp, n, greedy = continuation(scorer, text[:cut], text[cut:end], n_loops, tail=tail)
+            rows[name][0] -= lp
+            rows[name][1] += n
+            rows[name][2] += greedy
+    for name, (nats, n, hits) in rows.items():
+        words = max(len(docs), 1)
+        print(f"  {name:<24} {nats / max(n, 1) / 0.6931471805599453:.3f} bits/byte, "
+              f"greedy word {hits}/{words}", flush=True)
+
+
 def repetition(text: str) -> tuple[float, float]:
     words = text.split()
     tri = [tuple(words[i:i + 3]) for i in range(len(words) - 2)]
@@ -238,9 +270,14 @@ def main() -> None:
     parser.add_argument("--hellaswag", type=int, default=300)
     parser.add_argument("--arc", type=int, default=300)
     parser.add_argument("--wino", type=int, default=500)
-    parser.add_argument("--only", default="tasks,context,sampler,speed")
+    parser.add_argument("--tail", type=int, default=0,
+                        help="masked bytes after each scored answer (see edge_probe)")
+    parser.add_argument("--only", default="tasks,context,sampler,speed",
+                        help="comma list of tasks, edge, context, sampler, speed")
     args = parser.parse_args()
     only = set(args.only.split(","))
+    global TAIL
+    TAIL = args.tail
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     path = args.checkpoint
@@ -259,6 +296,10 @@ def main() -> None:
         print("\n1) zero-shot tasks", flush=True)
         run_tasks(scorer, args.loops, {"lambada": args.lambada, "hellaswag": args.hellaswag,
                                        "arc": args.arc, "wino": args.wino})
+    if "edge" in only:
+        val_path = args.val_file or fetch(args.data_repo, "val.jsonl.gz", "dataset")
+        print("\n1b) end-of-canvas probe: one word per held-out doc, left context only", flush=True)
+        edge_probe(scorer, load_val(val_path, 100, 4096), args.loops)
     if "context" in only:
         val_path = args.val_file or fetch(args.data_repo, "val.jsonl.gz", "dataset")
         print("\n2) context use: bits/byte on the second half, 50% of it masked", flush=True)
