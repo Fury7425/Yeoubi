@@ -392,7 +392,7 @@ def report(out_dir: str) -> None:
     results = [json.load(open(os.path.join(out_dir, f), encoding="utf-8"))
                for f in sorted(os.listdir(out_dir)) if f.endswith(".json")]
     tasks = list(LIMITS)
-    head = ["model", "params", "train tokens"] + tasks + ["avg", "wiki bpb", "judge bpb", "rep3"]
+    head = ["model", "params", "train tokens"] + tasks + ["avg", "wiki bpb", "judge bpb", "rep3", "gen bytes/s"]
     print("| " + " | ".join(head) + " |")
     print("|" + "---|" * len(head))
     for r in results:
@@ -414,9 +414,16 @@ def report(out_dir: str) -> None:
         jd = r.get("judge", {})
         cells.append(f"{jd['bits_per_byte']:.3f}" if jd else "-")
         cells.append(f"{100 * jd['rep3']:.0f}%" if jd else "-")
+        gen_bytes = sum(len(g["text"].encode()) for g in r.get("generations", []))
+        cells.append(f"{gen_bytes / r['gen_seconds']:.0f}" if r.get("gen_seconds") else "-")
         print("| " + " | ".join(cells) + " |")
     print("\nchance: " + ", ".join(f"{t} {100 * CHANCE[t]:.0f}%" for t in tasks)
           + "; n per task: " + ", ".join(f"{t} {LIMITS[t]}" for t in tasks))
+    # Same GPU, batch 1, PyTorch eager for every model: HF generate (fp32, KV cache) for the
+    # AR models, sample.denoise (64 steps per 256 bytes, no cache) for Yeoubi. Divide by
+    # ~4.2 for English BPE tokens/s. Engine choice dominates these numbers; see the README's
+    # C runtime figures for Yeoubi's deployment speed.
+    print("gen bytes/s: bytes generated / wall time over 16 samples of ~256 bytes, PyTorch eager, batch 1")
 
 
 def main() -> None:
