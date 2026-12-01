@@ -421,8 +421,8 @@ def report(out_dir: str) -> None:
           + "; n per task: " + ", ".join(f"{t} {LIMITS[t]}" for t in tasks))
     # Same GPU, batch 1, PyTorch eager for every model: HF generate (fp32, KV cache) for the
     # AR models, sample.denoise (64 steps per 256 bytes, no cache) for Yeoubi. Divide by
-    # ~4.2 for English BPE tokens/s. Engine choice dominates these numbers; see the README's
-    # C runtime figures for Yeoubi's deployment speed.
+    # ~4.2 for English BPE tokens/s. Engine choice dominates these numbers; time Yeoubi's
+    # deployment speed with the C runtime (scripts/colab_runtime_bench.sh).
     print("gen bytes/s: bytes generated / wall time over 16 samples of ~256 bytes, PyTorch eager, batch 1")
 
 
