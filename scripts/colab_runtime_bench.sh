@@ -22,7 +22,8 @@ test)
     CKPT=$2
     [ -x "$EXE" ] || { echo "no $EXE; run the build step first (log: build-cuda.log)"; exit 1; }
     python -m yeoubi.gguf_export "$CKPT" model.gguf
-    echo "gguf: $(du -h model.gguf | cut -f1) (checkpoint $(du -h "$CKPT" | cut -f1))"
+    # -L: hf_hub_download returns a symlink into the blob cache.
+    echo "gguf: $(du -hL model.gguf | cut -f1) (checkpoint $(du -hL "$CKPT" | cut -f1))"
     "$EXE" --list-devices
 
     echo "== parity against PyTorch (cosine of logits; --act none must reach 0.9999)"
