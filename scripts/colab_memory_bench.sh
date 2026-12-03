@@ -81,6 +81,19 @@ for spec in "gpt2:openai-community/gpt2" "pythia-160m:EleutherAI/pythia-160m" \
     echo "-- $name"
     if [ ! -f "$name.q4km.gguf" ]; then
         python -c "from huggingface_hub import snapshot_download as s; s('$repo', local_dir='hf-$name', allow_patterns=['*.json','*.safetensors','*.txt','*.model','tokenizer*'])" >/dev/null 2>&1
+        # GPT-2 and Pythia checkpoints carry attention-mask and rotary buffers
+        # (h.0.attn.bias, attention.masked_bias, rotary_emb.inv_freq) that current
+        # convert_hf_to_gguf.py refuses to map; they are not weights, so drop them.
+        python - "hf-$name" <<'PY'
+import glob, re, sys
+from safetensors.torch import load_file, save_file
+for f in glob.glob(sys.argv[1] + "/*.safetensors"):
+    t = load_file(f)
+    keep = {k: v.contiguous() for k, v in t.items()
+            if not re.search(r"\.(attn|attention)\.(bias|masked_bias)$|rotary_emb\.inv_freq$", k)}
+    if len(keep) != len(t):
+        save_file(keep, f, metadata={"format": "pt"})
+PY
         python llama-src/convert_hf_to_gguf.py "hf-$name" --outtype f16 --outfile "$name.f16.gguf" >/dev/null 2>&1 \
             && "$QUANT" "$name.f16.gguf" "$name.q4km.gguf" Q4_K_M >/dev/null 2>&1
         rm -rf "hf-$name" "$name.f16.gguf"
@@ -106,6 +119,7 @@ print(round(next(r['avg_ts'] for r in rows if r['n_prompt'] == 0 and r['n_gen'] 
 done
 fi   # SKIP_BASELINES
 
+if [ "${SKIP_YEOUBI:-0}" = 1 ]; then echo "== results"; cat "$CSV"; exit 0; fi
 echo "== Yeoubi runtime (CPU + Vulkan build)"
 cd "$ROOT"
 if [ ! -x build-mem/bin/yeoubi ]; then
