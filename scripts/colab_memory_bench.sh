@@ -23,16 +23,18 @@ echo "model,engine,device,setting,rss_mb,gpu_mb,file_mb,speed" > "$CSV"
 echo "== packages"
 apt-get -qq update >/dev/null 2>&1
 apt-get -qq install -y glslc libvulkan-dev vulkan-tools spirv-headers time >/dev/null 2>&1
-# Colab mounts the NVIDIA driver without a Vulkan ICD file; point the loader at it.
-if ! vulkaninfo --summary 2>/dev/null | grep -qi nvidia; then
-    mkdir -p /etc/vulkan/icd.d
-    echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libGLX_nvidia.so.0","api_version":"1.3"}}' \
-        > /etc/vulkan/icd.d/nvidia_icd.json
-    export LD_LIBRARY_PATH="/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
+# Headless NVIDIA containers (Colab, Modal) either lack a Vulkan ICD file or ship
+# one naming libGLX_nvidia, which refuses to create instances without a display.
+# The same driver answers through libEGL_nvidia, so point the loader there.
+if ! vulkaninfo --summary 2>/dev/null | grep -qiE "nvidia|tesla"; then
+    [ -d /usr/lib64-nvidia ] && export LD_LIBRARY_PATH="/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
+    echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0","api_version":"1.3"}}' \
+        > /tmp/nvidia_egl_icd.json
+    export VK_DRIVER_FILES=/tmp/nvidia_egl_icd.json VK_ICD_FILENAMES=/tmp/nvidia_egl_icd.json
 fi
 if vulkaninfo --summary 2>/dev/null | grep -qiE "nvidia|tesla"; then GPU=1; else GPU=0; fi
 export GPU
-echo "vulkan on the NVIDIA GPU: $GPU (0: CPU measurements only; Colab's driver mount has no Vulkan)"
+echo "vulkan on the NVIDIA GPU: $GPU (0: CPU measurements only)"
 
 # Peak GPU memory of a running process tree, sampled every 0.2 s, minus the idle level.
 idle=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1)
