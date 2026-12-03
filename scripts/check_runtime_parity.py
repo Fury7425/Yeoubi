@@ -119,8 +119,11 @@ def main() -> None:
     p.add_argument("--device", default=None, help="runtime --device (default: best)")
     p.add_argument("--weight-type", choices=("q4", "tq2", "tq1", "f16"), default=None,
                    help="runtime --weight-type (default: the device's best native type)")
-    p.add_argument("--kv-type", choices=("q4", "q8", "f16", "f32"), default=None,
-                   help="runtime --kv-type for --block (default: the runtime's q4; f32 is exact)")
+    # f32 by default: this is a parity check, and the runtime's default q4 cache
+    # re-rounds values (cosine 0.9993 vs 0.9996 on step 265500), which a handful
+    # of masked bytes' argmax agreement cannot tell from a real bug.
+    p.add_argument("--kv-type", choices=("q4", "q8", "f16", "f32"), default="f32",
+                   help="runtime --kv-type for --block (default f32, exact; the runtime itself defaults to q4)")
     p.add_argument("--prompt", default="The quick brown fox")
     p.add_argument("--length", type=int, default=64)
     p.add_argument("--block", type=int, default=0, help="check the KV-cached path with this block size")
