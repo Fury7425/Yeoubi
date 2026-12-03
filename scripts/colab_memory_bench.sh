@@ -31,7 +31,8 @@ if ! vulkaninfo --summary 2>/dev/null | grep -qi nvidia; then
     export LD_LIBRARY_PATH="/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
 fi
 if vulkaninfo --summary 2>/dev/null | grep -qiE "nvidia|tesla"; then GPU=1; else GPU=0; fi
-echo "vulkan on the NVIDIA GPU: $GPU"
+export GPU
+echo "vulkan on the NVIDIA GPU: $GPU (0: CPU measurements only; Colab's driver mount has no Vulkan)"
 
 # Peak GPU memory of a running process tree, sampled every 0.2 s, minus the idle level.
 idle=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1)
@@ -52,8 +53,12 @@ run() {   # run LABEL... -- CMD...; sets RSS_MB GPU_MB
 echo "== llama.cpp (prebuilt)"
 python - <<'EOF'
 import json, urllib.request, zipfile, tarfile, io
-rel = json.load(urllib.request.urlopen("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"))
-asset = next(a for a in rel["assets"] if "ubuntu-vulkan-x64" in a["name"])
+# "latest" can be a versioned tag with no binaries; the bNNNN builds carry them.
+want = "ubuntu-vulkan-x64" if __import__("os").environ.get("GPU") == "1" else "ubuntu-x64"
+rels = json.load(urllib.request.urlopen("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"))
+rel, asset = next((r, a) for r in rels for a in r["assets"]
+                  if a["name"].startswith("llama-") and a["name"].endswith(f"bin-{want}.tar.gz")
+                  or a["name"].endswith(f"bin-{want}.zip"))
 data = urllib.request.urlopen(asset["browser_download_url"]).read()
 if asset["name"].endswith(".zip"):
     zipfile.ZipFile(io.BytesIO(data)).extractall("llama")
