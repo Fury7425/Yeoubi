@@ -130,5 +130,8 @@ path.
   with INT8 weights, top-k, renormalised probabilities, and Switch capacity
   dropping in the same order. Experts run through `ggml_mul_mat_id`.
 - Not supported: legacy thinking tokens. Attention is plain softmax
-  attention, not flash attention. The KV cache stores its 4-bit values
-  dequantized, as F32.
+  attention, not flash attention.
+- The block sampler's KV cache is stored as 4-bit Q4_0 by default (the model
+  quantizes its cache to 4 bits). Q4_0 scales each 32 values where the model
+  scales each 64, so some values are rounded twice; `--kv-type f32` stores
+  PyTorch's values exactly (7x the memory) and `--kv-type q8|f16` sit between.

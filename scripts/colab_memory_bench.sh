@@ -123,18 +123,23 @@ print(hf_hub_download('$CKPT_REPO', n))")
 python -m yeoubi.gguf_export "$CKPT" "$OUT/yeoubi.gguf" >/dev/null
 file_mb=$(( $(stat -c %s "$OUT/yeoubi.gguf") / 1048576 ))
 "$EXE" --list-devices
+echo "-- KV-cached path against PyTorch, per KV storage type (cosine of logits; higher is closer)"
+for kvt in f32 q8 q4; do
+    python scripts/check_runtime_parity.py --checkpoint "$CKPT" --gguf "$OUT/yeoubi.gguf" --runtime "$EXE" \
+        --act a4 --block 8 --kv-type $kvt 2>&1 | grep -E '^\[|FAIL|OK' | sed "s/^/   kv $kvt: /"
+done
 vk=$("$EXE" --list-devices | awk '{print $1}' | grep -i vulkan | head -1)
 for dev in CPU ${vk}; do
     tag=cpu; [ "$dev" != CPU ] && tag=gpu
     for wt in tq2 q4; do
         [ "$tag" = cpu ] && [ "$wt" = q4 ] && continue
         [ "$tag" = gpu ] && [ "$wt" = tq2 ] && continue
-        for setting in "-n 256" "-n 4096 --block 256"; do
+        for setting in "-n 256" "-n 4096 --block 256 --kv-type q4" "-n 4096 --block 256 --kv-type f32"; do
             start=$(date +%s.%N)
             run "$EXE" -m "$OUT/yeoubi.gguf" -d "$dev" -t "$(nproc)" --weight-type "$wt" $setting --steps 16 -p "The history of"
             secs=$(python -c "import time; print(round(time.time() - $start, 1))")
             echo "   $dev $wt $setting: rss ${RSS_MB} MB, gpu ${GPU_MB} MB, file ${file_mb} MB, ${secs}s"
-            echo "yeoubi,yeoubi runtime $wt,$tag,${setting//,/ } (F32 KV cache),$RSS_MB,$GPU_MB,$file_mb,${secs} s total" >> "$CSV"
+            echo "yeoubi,yeoubi runtime $wt,$tag,${setting//,/ },$RSS_MB,$GPU_MB,$file_mb,${secs} s total" >> "$CSV"
         done
     done
 done

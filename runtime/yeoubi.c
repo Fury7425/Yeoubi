@@ -111,6 +111,7 @@ typedef struct {
     ggml_backend_buffer_t kvbuf;
     ten **kv_k, **kv_v;
     int kv_layers, kv_cap, kv_len, kv_loops;  // kv_cap / kv_len in global (patch) positions
+    enum ggml_type kv_type;                   // storage of kv_k/kv_v (--kv-type, default Q4_0)
 } model_t;
 
 static ten *get(model_t *m, const char *name) { return ggml_get_tensor(m->wctx, name); }
@@ -647,10 +648,13 @@ static void kv_alloc(model_t *m, int loops, int cap) {
     m->kv_k = malloc(sizeof(ten *) * m->kv_layers);
     m->kv_v = malloc(sizeof(ten *) * m->kv_layers);
     for (int i = 0; i < m->kv_layers; i++) {
-        // ponytail: stored dequantized in F32 (exactly PyTorch's read-back
-        // values) rather than bit-packed; pack when long contexts need the memory.
-        m->kv_k[i] = ggml_new_tensor_3d(m->kvctx, GGML_TYPE_F32, m->head_dim, m->n_heads, cap);
-        m->kv_v[i] = ggml_new_tensor_3d(m->kvctx, GGML_TYPE_F32, m->head_dim, m->n_heads, cap);
+        // The model's cache is 4-bit (kv_cache_bits), so it is stored as Q4_0 by
+        // default: 7x smaller than F32. Q4_0 scales each 32 values where PyTorch
+        // scales each 64 (one head), so storing re-rounds some values; F32
+        // (--kv-type f32) keeps PyTorch's read-back values exactly, for parity
+        // checks. Q8_0 sits between the two.
+        m->kv_k[i] = ggml_new_tensor_3d(m->kvctx, m->kv_type, m->head_dim, m->n_heads, cap);
+        m->kv_v[i] = ggml_new_tensor_3d(m->kvctx, m->kv_type, m->head_dim, m->n_heads, cap);
     }
     m->kvbuf = ggml_backend_alloc_ctx_tensors_from_buft(m->kvctx, ggml_backend_get_default_buffer_type(m->backend));
     if (!m->kvbuf) die("out of device memory for the KV cache");
@@ -932,8 +936,15 @@ static ten *attention(gb_t *b, block_t *L, ten *h) {
             ggml_build_forward_expand(b->gf, ggml_cpy(c, v, kv_view(b, m->kv_v[li], L0, T)));
         }
         if (L0 > 0) {
-            k = ggml_concat(c, kv_view(b, m->kv_k[li], 0, L0), k, 2);
-            v = ggml_concat(c, kv_view(b, m->kv_v[li], 0, L0), v, 2);
+            ten *ck = kv_view(b, m->kv_k[li], 0, L0), *cv = kv_view(b, m->kv_v[li], 0, L0);
+            if (m->kv_type != GGML_TYPE_F32) {
+                // Dequantized one layer at a time into graph scratch that the
+                // allocator reuses, so only the stored cache stays resident.
+                ck = ggml_cast(c, ck, GGML_TYPE_F32);
+                cv = ggml_cast(c, cv, GGML_TYPE_F32);
+            }
+            k = ggml_concat(c, ck, k, 2);
+            v = ggml_concat(c, cv, v, 2);
         }
     }
 
@@ -1492,6 +1503,7 @@ static void usage(void) {
         "  --revise-t-max F      only revise when t <= F (default 0.5)\n"
         "  --act a4|a8|none      activation quant: trained A4 stage (default), A8 stage, off\n"
         "  --weight-type T       q4 | tq2 | tq1 | f16: in-memory ternary format (default: fastest for the device)\n"
+        "  --kv-type T           q4 | q8 | f16 | f32: block-sampler KV cache storage (default q4; f32 is exact)\n"
         "  --dump-logits F       one forward at --t, write float32 logits, exit\n"
         "  --t F                 noise level for --dump-logits (default 1.0)\n"
         "  -v, --verbose         per-step progress and timing on stderr\n");
@@ -1509,7 +1521,7 @@ int main(int argc, char **argv) {
     opts_t o = { 0 };
     o.length = 256; o.steps = 20; o.threads = 4; o.temp = 0.9f; o.top_p = 0.95f; o.seed = 42;
     o.eta = 0.04f; o.revise_t_max = 0.5f; o.dump_t = 1.0f;
-    int act = ACT_A4, list = 0, weight_type = -1;
+    int act = ACT_A4, list = 0, weight_type = -1, kv_type = GGML_TYPE_Q4_0;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -1544,6 +1556,12 @@ int main(int argc, char **argv) {
                         : !strcmp(v, "tq1") ? GGML_TYPE_TQ1_0 : !strcmp(v, "f16") ? GGML_TYPE_F16 : -2;
             if (weight_type == -2) usage();
         }
+        else if (OPT("--kv-type")) {
+            const char *v = argv[++i];
+            kv_type = !strcmp(v, "q4") ? GGML_TYPE_Q4_0 : !strcmp(v, "q8") ? GGML_TYPE_Q8_0
+                    : !strcmp(v, "f16") ? GGML_TYPE_F16 : !strcmp(v, "f32") ? GGML_TYPE_F32 : -2;
+            if (kv_type == -2) usage();
+        }
         else if (OPT("--remask")) {
             const char *r = argv[++i];
             o.remask = !strcmp(r, "confidence") ? 1 : !strcmp(r, "remdm") ? 2 : !strcmp(r, "random") ? 0 : -1;
@@ -1571,6 +1589,7 @@ int main(int argc, char **argv) {
 
     model_t m = { 0 };
     m.act = act;
+    m.kv_type = (enum ggml_type) kv_type;
     if (o.device) {
         ggml_backend_dev_t d = ggml_backend_dev_by_name(o.device);
         if (!d) die("no device %s (see --list-devices)", o.device);
