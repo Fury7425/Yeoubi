@@ -50,6 +50,7 @@ run() {   # run LABEL... -- CMD...; sets RSS_MB GPU_MB
     GPU_MB=$(( peak > idle ? peak - idle : 0 ))
 }
 
+if [ "${SKIP_BASELINES:-0}" != 1 ]; then
 echo "== llama.cpp (prebuilt)"
 python - <<'EOF'
 import json, urllib.request, zipfile, tarfile, io
@@ -103,6 +104,7 @@ print(round(next(r['avg_ts'] for r in rows if r['n_prompt'] == 0 and r['n_gen'] 
         echo "$name,llama.cpp Q4_K_M,$dev,1024 tok ctx q4_0 KV,$RSS_MB,$GPU_MB,$file_mb,${tg:-} tok/s" >> "$CSV"
     done
 done
+fi   # SKIP_BASELINES
 
 echo "== Yeoubi runtime (CPU + Vulkan build)"
 cd "$ROOT"
