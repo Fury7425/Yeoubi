@@ -65,7 +65,8 @@ def summarise(files: dict) -> str:
 
 @app.local_entrypoint()
 def main(ckpt_repo: str = "", out: str = "compare_results", limit: int = 0, baselines: str = BASELINES):
-    jobs = [evaluate.spawn("yeoubi", ckpt_repo, limit), evaluate.spawn(baselines, "", limit)]
+    # --baselines "" re-measures only Yeoubi (a new checkpoint) and leaves the baselines' results alone.
+    jobs = [evaluate.spawn("yeoubi", ckpt_repo, limit)] + ([evaluate.spawn(baselines, "", limit)] if baselines else [])
     files = {}
     for job in jobs:
         files.update(job.get())
