@@ -43,6 +43,8 @@ def main():
         f"NS dtype now {M._ns_dtype('cuda', 0)}")
 
     model = BitRDTTransformer(RDTConfig(hidden_dim=768, n_heads=12, ffn_dim=2048)).to(dev)
+    for t in model.state_dict().values():   # DDP starts every rank from rank 0's weights
+        dist.broadcast(t, 0)
     muon_params, _ = split_params_for_muon(model)
     say(f"{len(muon_params)} Muon matrices, {sum(p.numel() for p in muon_params) / 1e6:.1f}M weights")
 
