@@ -20,15 +20,34 @@ References:
 - DeepSeek V4 technical report (2026): Muon used jointly with manifold-
   constrained hyper-connections for 1.6T-parameter stability.
 
-This implementation is single-device (no DDP / FSDP gather-scatter); the
-Newton-Schulz iteration runs locally on each weight matrix.
+Under DDP every rank holds the same all-reduced gradients, so the Newton-Schulz
+work is split: each rank orthogonalizes its share of the matrices and broadcasts
+the results. Momentum buffers stay full and identical on every rank, so
+checkpoints are the same as in a single-device run.
 """
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Iterable, List
 
 import torch
+import torch.distributed as dist
+
+
+@lru_cache(maxsize=None)
+def _ns_dtype(device_type: str, index: int) -> torch.dtype:
+    """Matmul dtype for Newton-Schulz on this device.
+
+    bf16 on GPUs with bf16 tensor cores (compute capability 8.0+). Older GPUs such as
+    the T4 (7.5) have fp16 tensor cores only and run bf16 matmuls on a slow path, so
+    they use fp16: it has more mantissa than bf16, and the iteration's values stay
+    far inside its range (the input is scaled to Frobenius norm 1, so every entry of
+    X, X X^T and the quintic polynomial is bounded by a small constant).
+    """
+    if device_type == "cuda":
+        return torch.bfloat16 if torch.cuda.get_device_capability(index)[0] >= 8 else torch.float16
+    return torch.bfloat16 if device_type == "xpu" else torch.float32
 
 
 # ---------------------------------------------------------------------------
@@ -36,7 +55,8 @@ import torch
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
-def _newton_schulz5(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
+def _newton_schulz5(G: torch.Tensor, steps: int = 5, eps: float = 1e-7,
+                    keep_dtype: bool = False) -> torch.Tensor:
     """Quintic Newton-Schulz iteration to compute the matrix sign / approximate
     orthogonalization of ``G``.
 
@@ -51,6 +71,8 @@ def _newton_schulz5(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch
         G: 2D tensor (out_features, in_features) — typically the momentum buffer.
         steps: Newton-Schulz iterations (5 is enough in practice).
         eps: Numerical floor for the spectral-norm normalization.
+        keep_dtype: Return the result in the working dtype instead of ``G``'s
+            (lossless, and half the bytes to broadcast between ranks).
 
     Returns:
         Orthogonalized tensor with the same shape as ``G``.
@@ -59,10 +81,9 @@ def _newton_schulz5(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch
         raise ValueError(f"Newton-Schulz expects a 2D matrix, got shape {tuple(G.shape)}")
     a, b, c = (3.4445, -4.7750, 2.0315)
 
-    # bf16 is fast on CUDA/XPU; on CPU bf16 matmuls are emulated in fp32
-    # and slower than running fp32 directly.
-    work_dtype = torch.bfloat16 if G.device.type in ("cuda", "xpu") else torch.float32
-    X = G.to(work_dtype)
+    # Half precision on accelerators (see _ns_dtype); on CPU bf16 matmuls are
+    # emulated in fp32 and slower than running fp32 directly.
+    X = G.to(_ns_dtype(G.device.type, G.device.index or 0))
     # Operate on the smaller dimension to keep the matmul cost down.
     transposed = X.size(0) > X.size(1)
     if transposed:
@@ -79,7 +100,7 @@ def _newton_schulz5(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch
 
     if transposed:
         X = X.T
-    return X.to(G.dtype)
+    return X if keep_dtype else X.to(G.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -157,13 +178,13 @@ class Muon(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        # Every rank sees the same all-reduced gradients and so skips the same
+        # parameters; rank r orthogonalizes items r, r + world, ... and broadcasts.
+        world = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+        rank = dist.get_rank() if world > 1 else 0
+        items, orthos = [], []   # (param, group), orthogonalized update in the NS dtype
         for group in self.param_groups:
-            lr = group["lr"]
             momentum = group["momentum"]
-            nesterov = group["nesterov"]
-            ns_steps = group["ns_steps"]
-            wd = group["weight_decay"]
-
             for p in group["params"]:
                 if p.grad is None:
                     continue
@@ -177,17 +198,29 @@ class Muon(torch.optim.Optimizer):
                 buf = state["momentum_buffer"]
 
                 buf.mul_(momentum).add_(g)
-                update = g.add(buf, alpha=momentum) if nesterov else buf
+                if len(items) % world == rank:
+                    update = g.add(buf, alpha=momentum) if group["nesterov"] else buf
+                    orthos.append(_newton_schulz5(update, steps=group["ns_steps"], keep_dtype=True))
+                else:   # filled by the owning rank's broadcast below
+                    orthos.append(torch.empty(p.shape, dtype=_ns_dtype(p.device.type, p.device.index or 0),
+                                              device=p.device))
+                items.append((p, group))
+        if world > 1:
+            # ponytail: one broadcast per matrix (~120 small collectives); bucket them
+            # into one flat all-gather if this ever shows up in a profile.
+            works = [dist.broadcast(o, src=i % world, async_op=True) for i, o in enumerate(orthos)]
+            for work in works:
+                work.wait()
 
-                ortho = _newton_schulz5(update, steps=ns_steps)
+        for (p, group), ortho in zip(items, orthos):
+            lr, wd = group["lr"], group["weight_decay"]
+            # Aspect-ratio scaling so the step size is shape-invariant.
+            out_dim, in_dim = p.shape
+            scale = max(1.0, out_dim / in_dim) ** 0.5
 
-                # Aspect-ratio scaling so the step size is shape-invariant.
-                out_dim, in_dim = p.shape
-                scale = max(1.0, out_dim / in_dim) ** 0.5
-
-                if wd != 0.0:
-                    p.mul_(1.0 - lr * wd)
-                p.add_(ortho.to(p.dtype), alpha=-lr * scale)
+            if wd != 0.0:
+                p.mul_(1.0 - lr * wd)
+            p.add_(ortho.to(p.dtype), alpha=-lr * scale)
 
         return loss
 
