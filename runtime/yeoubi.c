@@ -1283,7 +1283,8 @@ static int draw(const float *l, float temp, float top_p) {
 typedef struct {
     const char *model, *device, *prompt, *prompt_file, *dump;
     int length, steps, loops, threads, verbose, remask, block, auto_length;  // remask: 0 random, 1 confidence, 2 remdm
-    float temp, top_p, eta, revise, revise_t_max, dump_t;
+    int repeat_allowed;
+    float temp, top_p, eta, revise, revise_t_max, dump_t, repeat, repeat_base;
     uint64_t seed;
 } opts_t;
 
@@ -1306,10 +1307,43 @@ static float *make_noise(model_t *m, int T) {
     return z;
 }
 
+// sample.py _repeat_penalty (DRY at byte level): at each masked position, a
+// byte that would extend a run of at least --repeat-allowed bytes already in
+// the text (the last REPEAT_WINDOW committed bytes, then the canvas) loses
+// repeat * repeat_base^(run - allowed) logits. Only literal bytes match.
+#define REPEAT_WINDOW 512
+#define REPEAT_MAX_EXP 6
+static void repeat_penalty(const opts_t *o, const int32_t *hist, int hlen, const int32_t *ids, int T,
+                           float *logits, int rows) {
+    int h = hlen < REPEAT_WINDOW ? hlen : REPEAT_WINDOW, N = h + T;
+    int lmax = o->repeat_allowed + REPEAT_MAX_EXP;
+    int32_t *c = malloc(sizeof(int32_t) * N);
+    if (h) memcpy(c, hist + hlen - h, sizeof(int32_t) * h);
+    memcpy(c + h, ids, sizeof(int32_t) * T);
+    float pen[256];
+    for (int i = h; i < N; i++) {
+        if (c[i] != MASK_ID) continue;
+        memset(pen, 0, sizeof pen);
+        for (int j = 0; j < N; j++) {
+            if (j == i || c[j] >= 256) continue;
+            int run = 0;
+            while (run < lmax && i - run > 0 && j - run > 0 && c[i - run - 1] < 256
+                   && c[i - run - 1] == c[j - run - 1]) run++;
+            if (run < o->repeat_allowed) continue;
+            float v = o->repeat * powf(o->repeat_base, (float) (run - o->repeat_allowed));
+            if (v > pen[c[j]]) pen[c[j]] = v;
+        }
+        float *l = logits + (size_t) (i - h) * rows;
+        for (int v = 0; v < 256; v++) l[v] -= pen[v];
+    }
+    free(c);
+}
+
 // The denoising schedule over one canvas, in place. Positions < frozen are
 // prompt. fixed_loops > 0 pins the recurrent depth (required with a cache).
+// hist/hlen: committed bytes before the canvas, for --repeat-penalty only.
 static void denoise(model_t *m, const opts_t *o, int32_t *ids, int T, int frozen, int kv,
-                    int fixed_loops, float *logits) {
+                    int fixed_loops, float *logits, const int32_t *hist, int hlen) {
     int rows = (int) m->head->ne[1];
     char *masked = malloc(T);
     float *sc = NULL, p[VOCAB];
@@ -1327,6 +1361,8 @@ static void denoise(model_t *m, const opts_t *o, int32_t *ids, int T, int frozen
             if (!sc) sc = malloc(sizeof(float) * VOCAB * T);
             for (int i = 0; i < T; i++) softmax(logits + (size_t) i * rows, 1.0f, sc + (size_t) i * VOCAB);
         }
+        // After self-conditioning; the penalized logits feed the draw and the confidence ranking.
+        if (o->repeat > 0) repeat_penalty(o, hist, hlen, ids, T, logits, rows);
 
         for (int i = 0; i < T; i++) {
             masked[i] = ids[i] == MASK_ID;
@@ -1403,7 +1439,7 @@ static int run_canvas(model_t *m, const opts_t *o, const unsigned char *prompt, 
         free(z);
         write_logits(o->dump, logits, T, rows);
     } else {
-        denoise(m, o, ids, T, plen, KV_NONE, 0, logits);
+        denoise(m, o, ids, T, plen, KV_NONE, 0, logits, NULL, 0);
         emit(ids, T);
         fputc('\n', stdout);
     }
@@ -1428,6 +1464,11 @@ static int run_block(model_t *m, const opts_t *o, const unsigned char *prompt, i
 
     int32_t *ids  = malloc(sizeof(int32_t) * B);
     float *logits = malloc(sizeof(float) * rows * B);
+    // Everything committed so far, for --repeat-penalty: the patch-aligned
+    // prompt, then each finished block (the carry included).
+    int32_t *hist = malloc(sizeof(int32_t) * (total + 2 * B));  // blocks round up to whole patches
+    int hlen = 0;
+    for (int i = 0; i < commit_len; i++) hist[hlen++] = prompt[i];
     // Prompt in block-sized chunks: block-causal training never saw longer spans.
     for (int start = 0; start < commit_len; start += B) {
         int n = commit_len - start < B ? commit_len - start : B;
@@ -1455,7 +1496,8 @@ static int run_block(model_t *m, const opts_t *o, const unsigned char *prompt, i
             break;
         }
         int64_t t0 = ggml_time_us();
-        denoise(m, o, ids, T, nc, KV_READ, loops, logits);
+        denoise(m, o, ids, T, nc, KV_READ, loops, logits, hist, hlen);
+        for (int i = 0; i < T; i++) hist[hlen++] = ids[i];
         float *z = make_noise(m, T);
         forward(m, ids, T, 0.0f, loops, NULL, z, NULL, KV_COMMIT);
         free(z);
@@ -1474,6 +1516,7 @@ static int run_block(model_t *m, const opts_t *o, const unsigned char *prompt, i
     if (!o->dump) fputc('\n', stdout);
     free(ids);
     free(logits);
+    free(hist);
     return 0;
 }
 
@@ -1501,6 +1544,9 @@ static void usage(void) {
         "  --eta F               remdm cap (default 0.04)\n"
         "  --revise F            overwrite visible bytes above this confidence (default off)\n"
         "  --revise-t-max F      only revise when t <= F (default 0.5)\n"
+        "  --repeat-penalty F    DRY penalty against verbatim loops (default off; try 1.0)\n"
+        "  --repeat-base F       penalty growth per byte past --repeat-allowed (default 1.5)\n"
+        "  --repeat-allowed N    repeated runs shorter than N bytes are free (default 10)\n"
         "  --act a4|a8|none      activation quant: trained A4 stage (default), A8 stage, off\n"
         "  --weight-type T       q4 | tq2 | tq1 | f16: in-memory ternary format (default: fastest for the device)\n"
         "  --kv-type T           q4 | q8 | f16 | f32: block-sampler KV cache storage (default q4; f32 is exact)\n"
@@ -1521,6 +1567,7 @@ int main(int argc, char **argv) {
     opts_t o = { 0 };
     o.length = 256; o.steps = 20; o.threads = 4; o.temp = 0.9f; o.top_p = 0.95f; o.seed = 42;
     o.eta = 0.04f; o.revise_t_max = 0.5f; o.dump_t = 1.0f;
+    o.repeat_base = 1.5f; o.repeat_allowed = 10;
     int act = ACT_A4, list = 0, weight_type = -1, kv_type = GGML_TYPE_Q4_0;
 
     for (int i = 1; i < argc; i++) {
@@ -1543,6 +1590,9 @@ int main(int argc, char **argv) {
         else if (OPT("--eta"))               o.eta = (float) atof(argv[++i]);
         else if (OPT("--revise"))            o.revise = (float) atof(argv[++i]);
         else if (OPT("--revise-t-max"))      o.revise_t_max = (float) atof(argv[++i]);
+        else if (OPT("--repeat-penalty"))    o.repeat = (float) atof(argv[++i]);
+        else if (OPT("--repeat-base"))       o.repeat_base = (float) atof(argv[++i]);
+        else if (OPT("--repeat-allowed"))    o.repeat_allowed = atoi(argv[++i]);
         else if (OPT("--dump-logits"))       o.dump = argv[++i];
         else if (OPT("--t"))                 o.dump_t = (float) atof(argv[++i]);
         else if (OPT("--act")) {
@@ -1575,6 +1625,7 @@ int main(int argc, char **argv) {
 #undef OPT
     }
     if (o.steps < 1 || o.length < 1 || o.loops > MAX_LOOPS || o.block < 0) usage();
+    if (o.repeat < 0 || o.repeat_base < 1.0f || o.repeat_allowed < 1) usage();
 
     ggml_time_init();
     ggml_backend_load_all();  // dynamic backends (GGML_BACKEND_DL); no-op for static builds

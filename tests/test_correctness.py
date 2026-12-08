@@ -695,6 +695,57 @@ class TestRemdmRemask(unittest.TestCase):
         self.assertAlmostEqual(plain[0, : n // 2].float().mean().item(), 0.5, delta=0.02)
 
 
+class TestRepeatPenalty(unittest.TestCase):
+    """--repeat_penalty (byte-level DRY) penalizes only bytes that extend a repeat."""
+
+    def test_penalizes_the_byte_that_continues_the_longest_match(self):
+        from yeoubi.sample import _repeat_penalty
+
+        mask_id = 258
+        ids = torch.tensor([list(b"abcabcab") + [mask_id]])
+        is_masked = ids.eq(mask_id)
+        pen = _repeat_penalty(ids, is_masked, 258, multiplier=1.0, base=2.0, allowed=2)
+        # "abcab" (5 bytes) before the MASK also precedes the 'c' at index 5,
+        # so 'c' loses 2^(5 - 2); the shorter "ab" match at index 2 is outranked.
+        self.assertEqual(pen[0, 8, ord("c")].item(), 8.0)
+        self.assertEqual(pen[0, 8].count_nonzero().item(), 1)
+        self.assertEqual(pen[0, :8].count_nonzero().item(), 0, "visible rows are never penalized")
+
+    def test_history_counts_as_text(self):
+        from yeoubi.sample import _repeat_penalty
+
+        mask_id = 258
+        ids = torch.tensor([[mask_id]])
+        history = torch.tensor([[256] * 3 + list(b"xyzxy")])  # PAD on the left never matches
+        pen = _repeat_penalty(ids, ids.eq(mask_id), 258, 1.0, 2.0, 2, history=history)
+        self.assertEqual(pen[0, 0, ord("z")].item(), 1.0)
+        self.assertEqual(pen[0, 0].count_nonzero().item(), 1)
+
+    def test_denoise_breaks_a_greedy_loop(self):
+        from yeoubi.sample import denoise
+
+        class LoopModel:
+            """Always prefers 'a' over 'b': greedy decoding is an endless 'aaaa'."""
+
+            config = SimpleNamespace(mask_token_id=258, vocab_size=258, use_self_cond=False)
+
+            def eval(self):
+                return self
+
+            def __call__(self, ids, t, **kwargs):
+                logits = torch.full((*ids.shape, 259), -20.0)
+                logits[..., ord("a")] = 5.0
+                logits[..., ord("b")] = 4.0
+                return logits, torch.zeros(())
+
+        def run(penalty):
+            return denoise(LoopModel(), gen_length=48, steps=48, temperature=1e-3, top_p=1.0,
+                           seed=0, repeat_penalty=penalty, repeat_allowed=4)[0]
+
+        self.assertEqual(run(0.0), "a" * 48)
+        self.assertIn("b", run(10.0))
+
+
 class TestMdlmLossStaysFp32(unittest.TestCase):
     def test_loss_is_fp32_for_low_precision_logits(self):
         # An fp16 loss tensor turns GradScaler's 65536 into an inf gradient.

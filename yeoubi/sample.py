@@ -22,7 +22,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
-from .byte_codec import EOS_TOKEN_ID, MASK_TOKEN_ID, VOCAB_SIZE, decode_byte_ids
+from .byte_codec import EOS_TOKEN_ID, MASK_TOKEN_ID, PAD_TOKEN_ID, VOCAB_SIZE, decode_byte_ids
 from .diffusion import CosineSchedule, ThinkingMaskSchedule
 from .model import BitDiffusionTransformer, ModelConfig, self_cond_vector
 from . import MODEL_NAME
@@ -315,6 +315,80 @@ def _revise_step(
     return torch.where(revise, best, ids)
 
 
+# Block mode looks back at most this many committed bytes, so the penalty's
+# per-step cost (quadratic in canvas length) stays bounded however long the
+# output grows.
+_REPEAT_WINDOW = 512
+# Past allowed + this many matched bytes the penalty stops growing: it stays
+# finite, and the run-length loop below stays short.
+_REPEAT_MAX_EXP = 6
+
+
+@torch.no_grad()
+def _repeat_penalty(
+    ids: torch.Tensor,
+    is_masked: torch.Tensor,
+    vocab_size: int,
+    multiplier: float,
+    base: float,
+    allowed: int,
+    history: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Logit penalty that breaks verbatim loops, (B, T, vocab_size).
+
+    DRY ("don't repeat yourself") at byte level: for a masked position whose
+    left context already occurred elsewhere in the text, the byte that
+    followed that earlier occurrence would extend the repeat, so it loses
+    ``multiplier * base ** (run - allowed)`` logits, where ``run`` is the
+    length of the matched context (only runs >= ``allowed`` count). A
+    sweep on the step-372.5K checkpoint showed why this is needed: low
+    temperature or ``--remask confidence`` lifted real-word share from ~80%
+    to 91-96%, but the text then cycled ("of the land of the land ..."),
+    the usual greedy failure of a weak LM. A plain per-byte repetition
+    penalty cannot be used here: every byte of English repeats constantly.
+
+    ``allowed`` is in bytes, so it must be several times a token-level DRY's
+    setting: " of the " alone is 8 bytes. Only visible literal bytes (< 256)
+    match; MASK, PAD and EOS never do. ``history`` (B, H) is committed text
+    before ``ids`` (block mode, left-padded with PAD); its last
+    ``_REPEAT_WINDOW`` bytes join the canvas. Rows that are not masked get
+    zero, so revising visible bytes is unaffected.
+    """
+    canvas = ids if history is None else torch.cat([history[:, -_REPEAT_WINDOW:], ids], 1)
+    B, T = ids.shape
+    N = canvas.shape[1]
+    off = N - T
+    lmax = allowed + _REPEAT_MAX_EXP
+    vis = canvas < 256
+    eq = torch.zeros(B, N + lmax, N + lmax, dtype=torch.bool, device=ids.device)
+    eq[:, lmax:, lmax:] = (canvas[:, :, None] == canvas[:, None, :]) & vis[:, :, None] & vis[:, None, :]
+    # length[b, i, j]: common suffix of canvas[:off + i] and canvas[:j], capped at lmax.
+    run = torch.ones(B, T, N, dtype=torch.bool, device=ids.device)
+    length = torch.zeros(B, T, N, dtype=torch.int32, device=ids.device)
+    for k in range(1, lmax + 1):
+        run &= eq[:, lmax - k + off:lmax - k + N, lmax - k:lmax - k + N]
+        length += run
+    rows = torch.arange(off, N, device=ids.device)
+    cols = torch.arange(N, device=ids.device)
+    hit = (
+        (length >= allowed) & vis[:, None, :] & (rows[:, None] != cols[None, :])
+        & is_masked[:, :, None]
+    )
+    val = multiplier * base ** (length - allowed).float()
+    val = torch.where(hit, val, torch.zeros_like(val))
+    target = canvas.clamp(max=vocab_size - 1)[:, None, :].expand(B, T, N)
+    pen = torch.zeros(B, T, vocab_size, device=ids.device)
+    return pen.scatter_reduce(2, target, val, reduce="amax")
+
+
+def _check_repeat_args(multiplier: float, base: float, allowed: int) -> None:
+    if multiplier < 0 or base < 1.0 or allowed < 1:
+        raise ValueError(
+            f"repeat_penalty={multiplier} must be >= 0, repeat_base={base} >= 1, "
+            f"repeat_allowed={allowed} >= 1"
+        )
+
+
 def denoise(
     model: BitDiffusionTransformer,
     prompt: str = "",
@@ -331,6 +405,9 @@ def denoise(
     revise_t_max: float = 0.5,
     remask: str = "random",
     remdm_eta: float = 0.04,
+    repeat_penalty: float = 0.0,
+    repeat_base: float = 1.5,
+    repeat_allowed: int = 10,
 ) -> list[str]:
     """Generate text via iterative diffusion denoising.
 
@@ -364,6 +441,10 @@ def denoise(
             bytes). See :func:`_remask_step`.
         remdm_eta: Cap on the per-step probability that a committed byte is
             re-masked under ``remask="remdm"``; ignored otherwise.
+        repeat_penalty: DRY multiplier against verbatim loops (0.0 = off).
+            See :func:`_repeat_penalty`.
+        repeat_base: Growth of the penalty per byte past ``repeat_allowed``.
+        repeat_allowed: Repeated runs shorter than this many bytes are free.
 
     Returns:
         List of generated text strings.
@@ -372,6 +453,7 @@ def denoise(
         raise ValueError(f"revise_threshold={revise_threshold} must be in [0.0, 1.0)")
     if remask not in _REMASK_CHOICES:
         raise ValueError(f"remask must be one of {_REMASK_CHOICES}, got {remask!r}")
+    _check_repeat_args(repeat_penalty, repeat_base, repeat_allowed)
     model.eval()
     schedule = CosineSchedule()
     mask_token_id = model.config.mask_token_id
@@ -422,6 +504,13 @@ def denoise(
 
         # Identify currently masked positions (excluding frozen prefix)
         is_masked = (ids == mask_token_id)
+        # After self-conditioning, which must see the model's own beliefs. The
+        # penalized logits feed both the draw and the confidence ranking.
+        if repeat_penalty > 0 and is_masked.any():
+            pen = _repeat_penalty(
+                ids, is_masked, vocab_size, repeat_penalty, repeat_base, repeat_allowed,
+            )
+            logits = logits - F.pad(pen, (0, logits.shape[-1] - vocab_size)).to(logits.dtype)
 
         # Sample at all masked positions (batched)
         if is_masked.any():
@@ -809,11 +898,18 @@ class BlockDiffusionSampler:
         revise_t_max: float = 0.5,
         remask: str = "random",
         remdm_eta: float = 0.04,
+        repeat_penalty: float = 0.0,
+        repeat_base: float = 1.5,
+        repeat_allowed: int = 10,
     ):
         if not 0.0 <= revise_threshold < 1.0:
             raise ValueError(f"revise_threshold={revise_threshold} must be in [0.0, 1.0)")
         if remask not in _REMASK_CHOICES:
             raise ValueError(f"remask must be one of {_REMASK_CHOICES}, got {remask!r}")
+        _check_repeat_args(repeat_penalty, repeat_base, repeat_allowed)
+        self.repeat_penalty = repeat_penalty
+        self.repeat_base = repeat_base
+        self.repeat_allowed = repeat_allowed
         self.remask = remask
         # Only the block being denoised can be re-masked: committed blocks
         # are already in the KV cache.
@@ -874,6 +970,7 @@ class BlockDiffusionSampler:
         n_steps: int,
         gen: torch.Generator,
         frozen: Optional[torch.Tensor] = None,
+        history: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run the diffusion denoising schedule on a single block.
 
@@ -889,6 +986,8 @@ class BlockDiffusionSampler:
             gen: Random generator.
             frozen: Optional (B, block_len) bool mask of positions that must
                 never be revised (carried prompt bytes).
+            history: Optional (B, H) committed bytes before this block, for
+                the repetition penalty (PAD-padded on the left).
 
         Returns:
             (B, block_len) denoised token IDs.
@@ -920,6 +1019,13 @@ class BlockDiffusionSampler:
                 )
 
             is_masked = (block_ids == mask_token_id)
+            if self.repeat_penalty > 0 and is_masked.any():
+                vocab_size = self.model.config.vocab_size
+                pen = _repeat_penalty(
+                    block_ids, is_masked, vocab_size, self.repeat_penalty,
+                    self.repeat_base, self.repeat_allowed, history=history,
+                )
+                logits = logits - F.pad(pen, (0, logits.shape[-1] - vocab_size)).to(logits.dtype)
             block_ids = self._sample_masked(logits, is_masked, block_ids, gen)
             if self.revise_threshold > 0 and t_curr <= self.revise_t_max:
                 block_ids = _revise_step(
@@ -1107,9 +1213,20 @@ class BlockDiffusionSampler:
                 # Carried bytes are prompt, not model output: never revise them.
                 carry_frozen = torch.zeros_like(block_ids, dtype=torch.bool)
                 carry_frozen[:, :n_carry] = True
+            history = None
+            if self.repeat_penalty > 0:
+                # Everything already committed: the patch-aligned prompt, then
+                # (after the first block) the carry and every generated byte.
+                rows = [prompt_ids[:commit_len] + (carry + all_generated[b] if block_idx else [])
+                        for b in range(num_samples)]
+                width = max(len(r) for r in rows)
+                history = torch.tensor(
+                    [[PAD_TOKEN_ID] * (width - len(r)) + r for r in rows],
+                    dtype=torch.long, device=self.device,
+                ).view(num_samples, width)
             block_ids = self._denoise_block(
                 block_ids, kv_cache, rope_offset=current_offset,
-                n_steps=self.steps, gen=gen, frozen=carry_frozen,
+                n_steps=self.steps, gen=gen, frozen=carry_frozen, history=history,
             )
 
             # Commit content block to cache
@@ -1273,6 +1390,23 @@ def main() -> None:
         help="With --remask remdm: cap on the chance per step that a committed byte is "
              "re-masked. Higher revises more but needs more --steps to settle.",
     )
+    parser.add_argument(
+        "--repeat_penalty", type=float, default=0.0,
+        help="DRY penalty against verbatim loops (0 = off; try 1.0 with --remask confidence "
+             "or a low --temperature). A byte that would extend a run of at least "
+             "--repeat_allowed bytes already in the text loses penalty * base^(run - allowed) "
+             "logits (full denoiser and --block).",
+    )
+    parser.add_argument(
+        "--repeat_base", type=float, default=1.5,
+        help="With --repeat_penalty: growth per matched byte past --repeat_allowed.",
+    )
+    parser.add_argument(
+        "--repeat_allowed", type=int, default=10,
+        # Bytes, not tokens: " of the " is already 8, so a token-level DRY's
+        # 2 would forbid ordinary English.
+        help="With --repeat_penalty: repeated runs shorter than this many bytes are free.",
+    )
 
     # MoE args
     parser.add_argument("--use_moe", action="store_true", help="Enable MoE FFN layers")
@@ -1328,6 +1462,9 @@ def main() -> None:
             revise_t_max=args.revise_t_max,
             remask=args.remask,
             remdm_eta=args.remdm_eta,
+            repeat_penalty=args.repeat_penalty,
+            repeat_base=args.repeat_base,
+            repeat_allowed=args.repeat_allowed,
         )
         t0 = time.perf_counter()
         results = sampler.generate(
@@ -1416,6 +1553,9 @@ def main() -> None:
             revise_t_max=args.revise_t_max,
             remask=args.remask,
             remdm_eta=args.remdm_eta,
+            repeat_penalty=args.repeat_penalty,
+            repeat_base=args.repeat_base,
+            repeat_allowed=args.repeat_allowed,
         )
         wall_s = time.perf_counter() - t0
         n_tokens = args.num_samples * args.length
