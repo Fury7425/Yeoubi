@@ -327,7 +327,7 @@ class TestBlockSamplerMultiSample(unittest.TestCase):
 
         canvases = []
 
-        def fake_denoise(block_ids, kv_cache, rope_offset, n_steps, gen, frozen=None):
+        def fake_denoise(block_ids, kv_cache, rope_offset, n_steps, gen, frozen=None, history=None):
             canvases.append(block_ids.clone())
             return torch.where(block_ids == config.mask_token_id, torch.zeros_like(block_ids), block_ids)
 
